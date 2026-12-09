@@ -1,5 +1,5 @@
 x-django-base: &django-base
-  image: ghcr.io/amazoniacentral/sgn/sgn:v1.1.209
+  image: ghcr.io/amazoniacentral/sgn/sgn:v1.1.211
   restart: always
   working_dir: /code
   env_file:

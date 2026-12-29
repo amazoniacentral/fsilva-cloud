@@ -75,7 +75,7 @@ if [ -z "$DB_NAME" ]; then
         exit 1
     fi
 
-    echo "Selecione o banco de dados para ativar o pgvector:"
+    echo "Selecione o banco de dados para ativar as extensões:"
     for i in "${!DATABASES[@]}"; do
         echo "  $((i+1))) ${DATABASES[$i]}"
     done
@@ -95,16 +95,87 @@ if [ -z "$DB_NAME" ]; then
 fi
 
 echo "================================================================"
-echo "           ATIVAÇÃO DO EXTENSION PGVECTOR                       "
+echo "           SELEÇÃO DE EXTENSÕES POSTGRES                        "
+echo "================================================================"
+
+EXTS_DISPONIVEIS=("vector" "unaccent" "pg_trgm")
+EXTS_DESCRICOES=(
+    "pgvector (busca vetorial / embeddings)"
+    "unaccent (remover acentos em consultas)"
+    "pg_trgm (busca por trigramas / similaridade)"
+)
+
+echo "Escolha uma ou mais extensões para instalar (ex: 1, 2, 3, 1 3, 1,2,3 ou 'todas'):"
+for i in "${!EXTS_DISPONIVEIS[@]}"; do
+    echo "  $((i+1))) ${EXTS_DESCRICOES[$i]}"
+done
+echo "  4) Todas as anteriores"
+
+SELECTED_EXTS=()
+
+while true; do
+    echo -n "Digite sua escolha: "
+    read -r EXT_INPUT < /dev/tty
+
+    EXT_INPUT_LOWER=$(echo "$EXT_INPUT" | tr '[:upper:]' '[:lower:]' | xargs)
+    if [ "$EXT_INPUT_LOWER" = "todas" ] || [ "$EXT_INPUT_LOWER" = "todos" ]; then
+        SELECTED_EXTS=("vector" "unaccent" "pg_trgm")
+        break
+    fi
+
+    # Normaliza separadores (vírgula ou espaço)
+    EXT_CLEAN=$(echo "$EXT_INPUT" | tr ',' ' ')
+    read -ra TOKENS <<< "$EXT_CLEAN"
+
+    VALID=true
+    SELECTED_EXTS=()
+
+    for token in "${TOKENS[@]}"; do
+        case "$token" in
+            1)
+                [[ " ${SELECTED_EXTS[*]} " != *" vector "* ]] && SELECTED_EXTS+=("vector")
+                ;;
+            2)
+                [[ " ${SELECTED_EXTS[*]} " != *" unaccent "* ]] && SELECTED_EXTS+=("unaccent")
+                ;;
+            3)
+                [[ " ${SELECTED_EXTS[*]} " != *" pg_trgm "* ]] && SELECTED_EXTS+=("pg_trgm")
+                ;;
+            4)
+                SELECTED_EXTS=("vector" "unaccent" "pg_trgm")
+                break
+                ;;
+            *)
+                VALID=false
+                break
+                ;;
+        esac
+    done
+
+    if [ "$VALID" = true ] && [ ${#SELECTED_EXTS[@]} -gt 0 ]; then
+        break
+    else
+        echo "Opção inválida. Use números de 1 a 4 (ex: 1, 2 3, 1,2,3) ou 'todas'."
+    fi
+done
+
+echo "Extensões selecionadas: ${SELECTED_EXTS[*]}"
+echo "----------------------------------------------------------------"
+
+echo "================================================================"
+echo "           ATIVAÇÃO DAS EXTENSÕES                               "
 echo "           (Usando Admin: $ADMIN_USER)                          "
 echo "================================================================"
 
-echo "Verificando e ativando a extensão 'vector' no banco '$DB_NAME'..."
-
-docker exec -i "$CONTAINER_NAME" psql -U "$ADMIN_USER" -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS vector;"
+for ext in "${SELECTED_EXTS[@]}"; do
+    echo "Verificando e ativando a extensão '$ext' no banco '$DB_NAME'..."
+    docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS $ext;"
+done
 
 echo "----------------------------------------------------------------"
+echo "Extensões ativas verificadas no banco '$DB_NAME':"
+docker exec -i "$CONTAINER_NAME" psql -U "$ADMIN_USER" -d "$DB_NAME" -c "\dx"
 echo "================================================================"
 echo "  PROCESSO CONCLUÍDO COM SUCESSO!"
-echo "  A extensão 'vector' foi habilitada com sucesso no banco '$DB_NAME'."
+echo "  Extensões habilitadas no banco '$DB_NAME': ${SELECTED_EXTS[*]}"
 echo "================================================================"

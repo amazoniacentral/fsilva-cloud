@@ -40,10 +40,10 @@ selecionar_container() {
             echo "$((i+1))) ${containers[$i]}" >&2
         done
         read -rp "Opção: " idx < /dev/tty
-        
+
         if [[ ! "$idx" =~ ^[0-9]+$ ]] || [ "$idx" -lt 1 ] || [ "$idx" -gt "${#containers[@]}" ]; then
-             echo -e "${RED}Opção inválida.${RESET}"
-             exit 1
+            echo -e "${RED}Opção inválida.${RESET}"
+            exit 1
         fi
         echo "${containers[$((idx-1))]}"
     fi
@@ -53,12 +53,17 @@ selecionar_container() {
 extrair_credenciais() {
     local container_nome=$1
     echo -e "\n🔍 Extraindo credenciais de: ${CYAN}$container_nome${RESET}"
-    
-    local env_vars=$(docker exec "$container_nome" env || echo "")
+
+    local env_vars
+    env_vars=$(docker exec "$container_nome" env || echo "")
 
     if [[ "$container_nome" == *"django"* ]]; then
-        local DATABASE_URL=$(echo "$env_vars" | grep "^DATABASE_URL=" | cut -d'=' -f2- || true)
-        if [ -z "$DATABASE_URL" ]; then echo -e "${RED}❌ DATABASE_URL não encontrada.${RESET}"; exit 1; fi
+        local DATABASE_URL
+        DATABASE_URL=$(echo "$env_vars" | grep "^DATABASE_URL=" | cut -d'=' -f2- || true)
+        if [ -z "$DATABASE_URL" ]; then
+            echo -e "${RED}❌ DATABASE_URL não encontrada.${RESET}"
+            exit 1
+        fi
         PG_USER_APP=$(echo "$DATABASE_URL" | sed -E 's#postgres(ql)?://([^:]+):.*#\2#')
         PG_PASS_APP=$(echo "$DATABASE_URL" | sed -E 's#postgres(ql)?://[^:]+:([^@]+)@.*#\2#')
         PG_NAME=$(echo "$DATABASE_URL" | sed -E 's#.*/([^/?]+).*#\1#')
@@ -67,7 +72,7 @@ extrair_credenciais() {
         PG_NAME=$(echo "$env_vars" | grep -i "DB_POSTGRESDB_DATABASE" | cut -d'=' -f2 | tr -d '\r')
         PG_USER_APP=$(echo "$env_vars" | grep -i "DB_POSTGRESDB_USER" | cut -d'=' -f2 | tr -d '\r')
         PG_PASS_APP=$(echo "$env_vars" | grep -i "DB_POSTGRESDB_PASSWORD" | cut -d'=' -f2 | tr -d '\r')
-    
+
     else
         echo -e "${RED}❌ Não foi possível identificar tipo de aplicação em $container_nome${RESET}"
         exit 1
@@ -91,6 +96,10 @@ fi
 echo -e "${YELLOW}Selecione o Projeto:${RESET}"
 for i in "${!PROJETOS[@]}"; do echo "$((i+1))) ${PROJETOS[$i]}"; done
 read -rp "Projeto: " p_idx
+if [[ ! "$p_idx" =~ ^[0-9]+$ ]] || [ "$p_idx" -lt 1 ] || [ "$p_idx" -gt "${#PROJETOS[@]}" ]; then
+    echo -e "${RED}Opção inválida.${RESET}"
+    exit 1
+fi
 PROJETO_PREFIX="${PROJETOS[$((p_idx-1))]}"
 
 # CONTAINERS
@@ -99,19 +108,43 @@ CONTAINER_PG=$(selecionar_container "postgres" "$PROJETO_PREFIX" "PostgreSQL")
 CONTAINER_CELERY=$(selecionar_container "worker" "$PROJETO_PREFIX" "Celery Worker" false)
 CONTAINER_BEAT=$(selecionar_container "beat" "$PROJETO_PREFIX" "Celery Beat" false)
 
-# VOLUME
-echo -e "\n${YELLOW}Buscando volumes de Backup...${RESET}"
-mapfile -t VOLUMES < <(docker inspect "$CONTAINER_APP" --format='{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' | grep -v '^$')
-if [ ${#VOLUMES[@]} -eq 0 ]; then echo -e "${RED}❌ Nenhum volume encontrado.${RESET}"; exit 1; fi
+# ORIGEM DO DIRETÓRIO DE BACKUP (VOLUME DOCKER OU DIRETÓRIO DO HOST)
+echo -e "\n${YELLOW}Origem do diretório de backup:${RESET}"
+echo "1) Volume Docker do container"
+echo "2) Diretório específico no host (fora de volume)"
+read -rp "Escolha (1 ou 2): " ORIGEM_DIR
 
-mapfile -t VOLUMES_BACKUP < <(printf '%s\n' "${VOLUMES[@]}" | grep -i "backup" || printf '%s\n' "${VOLUMES[@]}")
+if [[ "$ORIGEM_DIR" == "1" ]]; then
+    echo -e "\n${YELLOW}Buscando volumes de Backup...${RESET}"
+    mapfile -t VOLUMES < <(docker inspect "$CONTAINER_APP" --format='{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name}}{{end}}{{end}}' | grep -v '^$')
+    if [ ${#VOLUMES[@]} -eq 0 ]; then
+        echo -e "${RED}❌ Nenhum volume encontrado.${RESET}"
+        exit 1
+    fi
 
-echo -e "\n${YELLOW}Selecione o volume:${RESET}"
-for i in "${!VOLUMES_BACKUP[@]}"; do echo "$((i+1))) ${VOLUMES_BACKUP[$i]}"; done
-read -rp "Escolha: " v_idx
-VOLUME_NAME="${VOLUMES_BACKUP[$((v_idx-1))]}"
+    mapfile -t VOLUMES_BACKUP < <(printf '%s\n' "${VOLUMES[@]}" | grep -i "backup" || printf '%s\n' "${VOLUMES[@]}")
 
-BACKUP_DIR="/var/lib/docker/volumes/${VOLUME_NAME}/_data"
+    echo -e "\n${YELLOW}Selecione o volume:${RESET}"
+    for i in "${!VOLUMES_BACKUP[@]}"; do echo "$((i+1))) ${VOLUMES_BACKUP[$i]}"; done
+    read -rp "Escolha: " v_idx
+    if [[ ! "$v_idx" =~ ^[0-9]+$ ]] || [ "$v_idx" -lt 1 ] || [ "$v_idx" -gt "${#VOLUMES_BACKUP[@]}" ]; then
+        echo -e "${RED}Opção inválida.${RESET}"
+        exit 1
+    fi
+    VOLUME_NAME="${VOLUMES_BACKUP[$((v_idx-1))]}"
+    BACKUP_DIR="/var/lib/docker/volumes/${VOLUME_NAME}/_data"
+elif [[ "$ORIGEM_DIR" == "2" ]]; then
+    read -rp "👉 Caminho do diretório de backup no host: " BACKUP_DIR
+    BACKUP_DIR="${BACKUP_DIR%/}"
+    if [ -z "$BACKUP_DIR" ]; then
+        echo -e "${RED}❌ Diretório inválido.${RESET}"
+        exit 1
+    fi
+    mkdir -p "$BACKUP_DIR"
+else
+    echo -e "${RED}Opção inválida.${RESET}"
+    exit 1
+fi
 
 # FLUXO DE BACKUP
 echo -e "\n------------------------------------------------"
@@ -135,18 +168,29 @@ if [[ "$OPCAO_INICIAL" == "1" ]]; then
     echo -e "\n${YELLOW}Selecione o backup remoto:${RESET}"
     for i in "${!REMOTE_FILES[@]}"; do echo "$((i+1))) ${REMOTE_FILES[$i]}"; done
     read -rp "Arquivo: " REMOTE_IDX
+    if [[ ! "$REMOTE_IDX" =~ ^[0-9]+$ ]] || [ "$REMOTE_IDX" -lt 1 ] || [ "$REMOTE_IDX" -gt "${#REMOTE_FILES[@]}" ]; then
+        echo -e "${RED}Opção inválida.${RESET}"
+        exit 1
+    fi
     REMOTE_FILE="${REMOTE_FILES[$((REMOTE_IDX-1))]}"
 
     docker run --rm -i -e SSHPASS="${RSYNC_ORIGEM_PASS}" -v "${BACKUP_DIR}:/backup" instrumentisto/rsync-ssh sh -c "apk add --no-cache sshpass >/dev/null 2>&1 && sshpass -e rsync -avz --progress -e 'ssh -o StrictHostKeyChecking=no' '${RSYNC_ORIGEM_USER}@${RSYNC_ORIGEM_IP}:${REMOTE_FILE}' /backup/"
     ARQUIVO_PARA_RESTAURAR="${BACKUP_DIR}/$(basename "$REMOTE_FILE")"
-else
+elif [[ "$OPCAO_INICIAL" == "2" ]]; then
     echo -e "\n📂 Arquivos disponíveis em $BACKUP_DIR:"
-    mapfile -t BACKUPS < <(find "$BACKUP_DIR" -type f \( -name "*.backup" -o -name "*.sql" -o -name "*.sql.gz" \))
+    mapfile -t BACKUPS < <(find "$BACKUP_DIR" -maxdepth 3 -type f \( -name "*.backup" -o -name "*.sql" -o -name "*.sql.gz" \) | sort)
     if [ ${#BACKUPS[@]} -eq 0 ]; then echo -e "${RED}❌ Nenhum backup encontrado.${RESET}"; exit 1; fi
 
-    for i in "${!BACKUPS[@]}"; do echo "$((i+1))) $(basename "${BACKUPS[$i]}")"; done
+    for i in "${!BACKUPS[@]}"; do echo "$((i+1))) ${BACKUPS[$i]#"$BACKUP_DIR"/}"; done
     read -rp "Selecione o backup: " SELECAO
+    if [[ ! "$SELECAO" =~ ^[0-9]+$ ]] || [ "$SELECAO" -lt 1 ] || [ "$SELECAO" -gt "${#BACKUPS[@]}" ]; then
+        echo -e "${RED}Opção inválida.${RESET}"
+        exit 1
+    fi
     ARQUIVO_PARA_RESTAURAR="${BACKUPS[$((SELECAO-1))]}"
+else
+    echo -e "${RED}Opção inválida.${RESET}"
+    exit 1
 fi
 
 # APLICA EXTRAÇÃO DE CREDENCIAIS

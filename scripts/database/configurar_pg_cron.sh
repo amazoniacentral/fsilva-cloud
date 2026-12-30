@@ -12,8 +12,21 @@ fi
 [ -z "$ADMIN_USER" ] && ADMIN_USER="postgres"
 
 # --- VERIFICAÇÃO DE ARGUMENTOS ---
+# Uso:
+#   bash configurar_pg_cron.sh [CONTAINER] [BANCOS_EXTENSAO_CSV] [BANCO_JOB]
+# Ex.:
+#   bash configurar_pg_cron.sh fsilva-cloud-dev-postgres-1 postgres,sgn sgn
 CONTAINER_NAME="${1:-}"
-TARGET_DB="${2:-}"
+EXT_DBS_ARG="${2:-}"
+TARGET_DB="${3:-}"
+
+db_exists() {
+    local container="$1"
+    local dbname="$2"
+    docker exec "$container" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A \
+        -v dbname="$dbname" \
+        -c "SELECT 1 FROM pg_database WHERE datname = :'dbname'" | grep -q 1
+}
 
 if [ -n "$CONTAINER_NAME" ]; then
     if ! docker ps --format "{{.Names}}" | grep -q "^${CONTAINER_NAME}$"; then
@@ -23,9 +36,7 @@ if [ -n "$CONTAINER_NAME" ]; then
 fi
 
 if [ -n "$CONTAINER_NAME" ] && [ -n "$TARGET_DB" ]; then
-    if ! docker exec "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A \
-        -v dbname="$TARGET_DB" \
-        -c "SELECT 1 FROM pg_database WHERE datname = :'dbname'" | grep -q 1; then
+    if ! db_exists "$CONTAINER_NAME" "$TARGET_DB"; then
         echo "ERRO: Banco '$TARGET_DB' não existe no container '$CONTAINER_NAME'."
         exit 1
     fi
@@ -62,7 +73,7 @@ if [ -z "$CONTAINER_NAME" ]; then
 fi
 
 echo "================================================================"
-echo "           VERIFICAÇÃO DE PRELOAD E BANCO CENTRAL               "
+echo "           VERIFICAÇÃO DE PRELOAD E ATIVAÇÃO DO PG_CRON         "
 echo "================================================================"
 
 SHARED_LIBS=$(docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A -c "SHOW shared_preload_libraries;")
@@ -76,19 +87,93 @@ CRON_DB=$(docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_US
 [ -z "$CRON_DB" ] && CRON_DB="postgres"
 
 echo "shared_preload_libraries: $SHARED_LIBS"
-echo "Banco central do pg_cron: $CRON_DB"
-echo "Ativando extensão pg_cron em '$CRON_DB'..."
-docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$CRON_DB" -c "CREATE EXTENSION IF NOT EXISTS pg_cron;"
+echo "Banco central do pg_cron (cron.database_name): $CRON_DB"
+
+mapfile -t ALL_DBS < <(docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('rdsadmin') ORDER BY datname;")
+
+SELECTED_EXT_DBS=()
+
+if [ -n "$EXT_DBS_ARG" ]; then
+    IFS=',' read -ra RAW_DBS <<< "$EXT_DBS_ARG"
+    for d in "${RAW_DBS[@]}"; do
+        d=$(echo "$d" | xargs)
+        [ -z "$d" ] && continue
+        if ! db_exists "$CONTAINER_NAME" "$d"; then
+            echo "ERRO: Banco '$d' não existe no container '$CONTAINER_NAME'."
+            exit 1
+        fi
+        SELECTED_EXT_DBS+=("$d")
+    done
+else
+    echo "Em qual(is) banco(s) você quer ativar (CREATE EXTENSION) o pg_cron?"
+    echo "  0) Apenas o banco central ($CRON_DB)"
+    echo "  A) Todos os bancos listados abaixo"
+    for i in "${!ALL_DBS[@]}"; do
+        echo "  $((i+1))) ${ALL_DBS[$i]}"
+    done
+    echo "Você pode digitar um número, vários separados por vírgula (ex: 1,4) ou A."
+
+    while true; do
+        echo -n "Escolha [padrão 0]: "
+        read -r EXT_CHOICE < /dev/tty
+        EXT_CHOICE=$(echo "${EXT_CHOICE:-0}" | tr -d '[:space:]')
+
+        if [ "$EXT_CHOICE" = "0" ]; then
+            SELECTED_EXT_DBS=("$CRON_DB")
+            break
+        elif [[ "$EXT_CHOICE" =~ ^[aA]$ ]]; then
+            SELECTED_EXT_DBS=("${ALL_DBS[@]}")
+            break
+        fi
+
+        IFS=',' read -ra TOKENS <<< "$EXT_CHOICE"
+        VALID=true
+        TEMP_LIST=()
+        for tok in "${TOKENS[@]}"; do
+            if [[ "$tok" =~ ^[0-9]+$ ]] && [ "$tok" -ge 1 ] && [ "$tok" -le "${#ALL_DBS[@]}" ]; then
+                TEMP_LIST+=("${ALL_DBS[$((tok-1))]}")
+            else
+                VALID=false
+                break
+            fi
+        done
+
+        if [ "$VALID" = true ] && [ ${#TEMP_LIST[@]} -gt 0 ]; then
+            SELECTED_EXT_DBS=("${TEMP_LIST[@]}")
+            break
+        else
+            echo "Opção inválida."
+        fi
+    done
+fi
+
+# Garante que o banco central do pg_cron sempre tenha a extensão ativa e evita duplicatas
+FINAL_EXT_DBS=("$CRON_DB")
+for db in "${SELECTED_EXT_DBS[@]}"; do
+    ALREADY=false
+    for existing in "${FINAL_EXT_DBS[@]}"; do
+        if [ "$existing" = "$db" ]; then
+            ALREADY=true
+            break
+        fi
+    done
+    [ "$ALREADY" = false ] && FINAL_EXT_DBS+=("$db")
+done
+
+for db in "${FINAL_EXT_DBS[@]}"; do
+    echo "Ativando extensão pg_cron em '$db'..."
+    docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$db" -c "CREATE EXTENSION IF NOT EXISTS pg_cron;"
+done
 
 echo "================================================================"
 echo "           AGENDAMENTO MULTI-BANCO (OPCIONAL)                   "
 echo "================================================================"
 
 if [ -z "$TARGET_DB" ]; then
-    mapfile -t DATABASES < <(docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres', 'rdsadmin');")
+    mapfile -t DATABASES < <(docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres', 'rdsadmin') ORDER BY datname;")
 
     if [ ${#DATABASES[@]} -gt 0 ]; then
-        echo "Deseja agendar um REFRESH MATERIALIZED VIEW CONCURRENTLY em algum banco? (s/N): "
+        echo -n "Deseja agendar um REFRESH MATERIALIZED VIEW CONCURRENTLY em algum banco? (s/N): "
         read -r AGENDAR < /dev/tty
         if [[ "$AGENDAR" =~ ^[sS]$ ]]; then
             echo "Selecione o banco alvo:"

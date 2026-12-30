@@ -13,8 +13,10 @@ make with_llvm=no install && \
 cd /tmp && \
 git clone --depth 1 https://github.com/citusdata/pg_cron.git && \
 cd pg_cron && \
-make LLVM=no && \
-make LLVM=no install && \
+make && \
+mkdir -p "$(pg_config --pkglibdir)" "$(pg_config --sharedir)/extension" && \
+cp pg_cron.so "$(pg_config --pkglibdir)/" && \
+cp pg_cron.control pg_cron--*.sql "$(pg_config --sharedir)/extension/" && \
 cd / && \
 rm -rf /tmp/pgvector /tmp/pg_cron && \
 apk del .build-deps

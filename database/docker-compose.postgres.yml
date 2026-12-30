@@ -15,11 +15,15 @@ services:
           cpus: '0.05'
           memory: 128M
 
-    env_file: 
+    env_file:
       - .env
 
     command:
       - "postgres"
+      - "-c"
+      - "shared_preload_libraries=pg_cron"
+      - "-c"
+      - "cron.database_name=postgres"
       - "-c"
       - "shared_buffers=256MB"
       - "-c"
@@ -28,7 +32,7 @@ services:
       - "maintenance_work_mem=64MB"
       - "-c"
       - "max_connections=100"
-      - "-c"                     
+      - "-c"
       - "idle_session_timeout=60000"
 
     volumes:
@@ -37,7 +41,7 @@ services:
     networks:
       - default
       - net_db
-      
+
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 10s

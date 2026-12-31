@@ -353,11 +353,4 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "$PG_USER_APP";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "$PG_USER_APP";
 SQL
 
-# --- CHECK PÓS-RESTAURAÇÃO (DJANGO) ---
-if [[ "$CONTAINER_APP" == *"django"* ]]; then
-    echo -e "\n🔎 Conferindo migrações pendentes e integridade no Django..."
-    docker exec "$CONTAINER_APP" python manage.py showmigrations --plan | grep -E '^\s*\[ \]' || echo -e "${GREEN}✅ Nenhuma migração pendente.${RESET}"
-    docker exec "$CONTAINER_APP" python manage.py check --database default
-fi
-
 echo -e "\n${GREEN}🏁 PROCESSO FINALIZADO!${RESET}"

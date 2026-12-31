@@ -282,19 +282,28 @@ if [ "$EXT_RODADO" = true ]; then
 fi
 
 echo -e "\n⏳ Restaurando: $(basename "$ARQUIVO_PARA_RESTAURAR")"
+set +e
 if head -c 5 "$ARQUIVO_PARA_RESTAURAR" | grep -q "PGDMP"; then
     docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-        pg_restore -U "$PG_SUPER_USER" -d "$PG_NAME" --no-owner --no-privileges --exit-on-error \
+        pg_restore -U "$PG_SUPER_USER" -d "$PG_NAME" --no-owner --no-privileges \
         < "$ARQUIVO_PARA_RESTAURAR"
+    RESTORE_RC=$?
 elif [[ "$ARQUIVO_PARA_RESTAURAR" == *.gz ]]; then
     gunzip -c "$ARQUIVO_PARA_RESTAURAR" \
         | sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' \
         | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME"
+            psql -U "$PG_SUPER_USER" -d "$PG_NAME"
+    RESTORE_RC=$?
 else
     sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' "$ARQUIVO_PARA_RESTAURAR" \
         | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME"
+            psql -U "$PG_SUPER_USER" -d "$PG_NAME"
+    RESTORE_RC=$?
+fi
+set -e
+
+if [ "$RESTORE_RC" -ne 0 ]; then
+    echo -e "${YELLOW}⚠️ Restore encerrou com avisos/erros (exit=${RESTORE_RC}), seguindo para pós-ajuste (igual ao clone de teste).${RESET}"
 fi
 
 # Garante immutable_unaccent apos restore se o extensao_vetor.sh foi usado

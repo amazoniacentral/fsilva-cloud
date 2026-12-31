@@ -67,11 +67,16 @@ extrair_credenciais() {
         PG_USER_APP=$(echo "$DATABASE_URL" | sed -E 's#postgres(ql)?://([^:]+):.*#\2#')
         PG_PASS_APP=$(echo "$DATABASE_URL" | sed -E 's#postgres(ql)?://[^:]+:([^@]+)@.*#\2#')
         PG_NAME=$(echo "$DATABASE_URL" | sed -E 's#.*/([^/?]+).*#\1#')
+        PG_HOST_APP=$(echo "$DATABASE_URL" | sed -E 's#postgres(ql)?://[^@]+@([^:/?#]+).*#\2#')
+        PG_PORT_APP=$(echo "$DATABASE_URL" | sed -E 's#postgres(ql)?://[^@]+@[^:/?#]+:([0-9]+).*#\2#')
+        [ "$PG_PORT_APP" = "$DATABASE_URL" ] && PG_PORT_APP="5432"
 
     elif [[ "$container_nome" == *"n8n"* ]]; then
         PG_NAME=$(echo "$env_vars" | grep -i "DB_POSTGRESDB_DATABASE" | cut -d'=' -f2 | tr -d '\r')
         PG_USER_APP=$(echo "$env_vars" | grep -i "DB_POSTGRESDB_USER" | cut -d'=' -f2 | tr -d '\r')
         PG_PASS_APP=$(echo "$env_vars" | grep -i "DB_POSTGRESDB_PASSWORD" | cut -d'=' -f2 | tr -d '\r')
+        PG_HOST_APP="$CONTAINER_PG"
+        PG_PORT_APP="5432"
 
     else
         echo -e "${RED}❌ Não foi possível identificar tipo de aplicação em $container_nome${RESET}"
@@ -117,6 +122,69 @@ GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "$PG_USER_APP";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "$PG_USER_APP";
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "$PG_USER_APP";
 SQL
+}
+
+executar_teste_migrate() {
+    local db_teste=$1
+
+    if [[ "$CONTAINER_APP" != *"django"* ]]; then
+        echo -e "${YELLOW}⚠️ Teste de migrate disponível apenas para container Django.${RESET}"
+        return
+    fi
+
+    local host_teste="${PG_HOST_APP:-$CONTAINER_PG}"
+    local port_teste="${PG_PORT_APP:-5432}"
+    local url_teste="postgresql://${PG_USER_APP}:${PG_PASS_APP}@${host_teste}:${port_teste}/${db_teste}"
+
+    echo -e "\n🧪 Conexão de teste preparada em ${CYAN}${CONTAINER_APP}${RESET}:"
+    echo -e "   DATABASE_URL=${url_teste}"
+    echo -e "\n${YELLOW}O que deseja fazer agora?${RESET}"
+    echo "1) Executar migrate (e check) no banco de teste"
+    echo "2) Apenas abrir o container conectado ao banco de teste"
+    echo "3) Cancelar"
+    read -rp "Escolha (1, 2 ou 3): " ACAO_TESTE
+
+    case "$ACAO_TESTE" in
+        2)
+            echo -e "\n🐚 Abrindo shell em ${CYAN}${CONTAINER_APP}${RESET} conectado em ${YELLOW}${db_teste}${RESET}..."
+            exec docker exec -it -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" sh
+            ;;
+        3)
+            echo -e "${YELLOW}⏭️ Teste cancelado.${RESET}"
+            return
+            ;;
+        1)
+            ;;
+        *)
+            echo -e "${RED}Opção inválida.${RESET}"
+            return 1
+            ;;
+    esac
+
+    set +e
+    docker exec -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" \
+        python manage.py migrate --verbosity 2
+    local rc=$?
+    set -e
+
+    if [ "$rc" -ne 0 ]; then
+        echo -e "${RED}❌ Falha no migrate de teste (exit=${rc}). Banco original '${PG_NAME}' intacto.${RESET}"
+        read -rp "Deseja abrir shell interativo no container com essa DATABASE_URL para inspecionar? (s/n): " ABRIR_SHELL
+        if [[ "$ABRIR_SHELL" =~ ^[Ss]$ ]]; then
+            exec docker exec -it -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" sh
+        fi
+        return "$rc"
+    fi
+
+    echo -e "\n🔎 Rodando check do Django em ${YELLOW}${db_teste}${RESET}..."
+    docker exec -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" \
+        python manage.py check --database default
+
+    echo -e "${GREEN}✅ Teste de migrate concluído com sucesso em ${db_teste}!${RESET}"
+    read -rp "Deseja abrir shell interativo conectado em '${db_teste}'? (s/n): " ABRIR_SHELL
+    if [[ "$ABRIR_SHELL" =~ ^[Ss]$ ]]; then
+        exec docker exec -it -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" sh
+    fi
 }
 
 clear
@@ -206,6 +274,12 @@ SQL
         [ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
 
         echo -e "\n${GREEN}🏁 CLONE CONCLUÍDO: ${PG_TARGET_DB} -> ${PG_NAME}!${RESET}"
+        exit 0
+    fi
+
+    read -rp "Deseja preparar/executar o teste em '${PG_TARGET_DB}' agora? (s/n): " RODAR_TESTE_EXISTENTE
+    if [[ "$RODAR_TESTE_EXISTENTE" =~ ^[Ss]$ ]]; then
+        executar_teste_migrate "$PG_TARGET_DB"
         exit 0
     fi
 fi
@@ -390,3 +464,8 @@ fi
 ajustar_posse_db "$PG_TARGET_DB"
 
 echo -e "\n${GREEN}🏁 PROCESSO FINALIZADO! Banco restaurado em: ${PG_TARGET_DB}${RESET}"
+
+read -rp "Deseja preparar/executar o teste em '${PG_TARGET_DB}' agora? (s/n): " RODAR_TESTE_POS
+if [[ "$RODAR_TESTE_POS" =~ ^[Ss]$ ]]; then
+    executar_teste_migrate "$PG_TARGET_DB"
+fi

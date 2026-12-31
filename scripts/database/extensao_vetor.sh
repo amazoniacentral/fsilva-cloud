@@ -1,17 +1,28 @@
 #!/bin/bash
 set -e
 
-# Define o diretório onde o script está localizado
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 MAIN_DB_ENV="$SCRIPT_DIR/../../database/.env"
 
-# Extração de ADMIN_USER
+ADMIN_USER=""
+ADMIN_PASS=""
 if [ -f "$MAIN_DB_ENV" ]; then
-    ADMIN_USER=$(grep '^POSTGRES_USER=' "$MAIN_DB_ENV" | cut -d '=' -f2- | tr -d '"' | tr -d "'")
+    ADMIN_USER=$(grep '^POSTGRES_USER=' "$MAIN_DB_ENV" | cut -d '=' -f2- | tr -d '\r"' | tr -d "'" || true)
+    ADMIN_PASS=$(grep '^POSTGRES_PASSWORD=' "$MAIN_DB_ENV" | cut -d '=' -f2- | tr -d '\r"' | tr -d "'" || true)
 fi
 [ -z "$ADMIN_USER" ] && ADMIN_USER="postgres"
 
-# --- VERIFICAÇÃO DE ARGUMENTOS ---
+run_psql() {
+    local container=$1
+    local db=$2
+    shift 2
+    if [ -n "$ADMIN_PASS" ]; then
+        docker exec -i -e "PGPASSWORD=${ADMIN_PASS}" "$container" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$db" "$@"
+    else
+        docker exec -i "$container" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$db" "$@"
+    fi
+}
+
 CONTAINER_NAME="${1:-}"
 DB_NAME="${2:-}"
 
@@ -20,9 +31,8 @@ if [ -n "$CONTAINER_NAME" ] && [ -n "$DB_NAME" ]; then
         echo "ERRO: Container '$CONTAINER_NAME' não está rodando."
         exit 1
     fi
-    if ! docker exec "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A \
-        -v dbname="$DB_NAME" \
-        -c "SELECT 1 FROM pg_database WHERE datname = :'dbname'" | grep -q 1; then
+    DB_SAFE=$(printf '%s' "$DB_NAME" | sed "s/'/''/g")
+    if ! run_psql "$CONTAINER_NAME" postgres -t -A -c "SELECT 1 FROM pg_database WHERE datname = '${DB_SAFE}';" | grep -q 1; then
         echo "ERRO: Banco '$DB_NAME' não existe no container '$CONTAINER_NAME'."
         exit 1
     fi
@@ -64,7 +74,7 @@ echo "           SELEÇÃO DE BANCO DE DADOS                            "
 echo "================================================================"
 
 if [ -z "$DB_NAME" ]; then
-    mapfile -t DATABASES < <(docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres', 'rdsadmin');")
+    mapfile -t DATABASES < <(run_psql "$CONTAINER_NAME" postgres -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres', 'rdsadmin');")
 
     if [ ${#DATABASES[@]} -eq 0 ]; then
         echo "ERRO: Nenhum banco de dados personalizado encontrado nesse container."
@@ -166,7 +176,7 @@ UNACCENT_ATIVADO=false
 
 for ext in "${SELECTED_EXTS[@]}"; do
     echo "Verificando e ativando a extensão '$ext' no banco '$DB_NAME'..."
-    docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS $ext;"
+    run_psql "$CONTAINER_NAME" "$DB_NAME" -c "CREATE EXTENSION IF NOT EXISTS $ext;"
     if [ "$ext" = "unaccent" ]; then
         UNACCENT_ATIVADO=true
     fi
@@ -174,7 +184,7 @@ done
 
 if [ "$UNACCENT_ATIVADO" = true ]; then
     echo "Criando/atualizando função 'public.immutable_unaccent(text)' no banco '$DB_NAME'..."
-    docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$DB_NAME" <<'SQL'
+    run_psql "$CONTAINER_NAME" "$DB_NAME" <<'SQL'
 CREATE OR REPLACE FUNCTION public.immutable_unaccent(text)
 RETURNS text
 LANGUAGE sql
@@ -187,7 +197,7 @@ fi
 
 echo "----------------------------------------------------------------"
 echo "Extensões ativas verificadas no banco '$DB_NAME':"
-docker exec -i "$CONTAINER_NAME" psql -v ON_ERROR_STOP=1 -U "$ADMIN_USER" -d "$DB_NAME" -c "\dx"
+run_psql "$CONTAINER_NAME" "$DB_NAME" -c "\dx"
 echo "================================================================"
 echo "  PROCESSO CONCLUÍDO COM SUCESSO!"
 echo "  Extensões habilitadas no banco '$DB_NAME': ${SELECTED_EXTS[*]}"

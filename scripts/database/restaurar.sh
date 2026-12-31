@@ -255,6 +255,8 @@ aplicar_extensoes_direto() {
     docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
         psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
 CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS unaccent;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 SQL
 }
@@ -264,9 +266,12 @@ if [ -f "./extensao_vetor.sh" ]; then
     if [[ "$CONFIRMA_EXT" =~ ^[Ss]$ ]]; then
         echo -e "${YELLOW}Executando script de extensões...${RESET}"
         if ! bash ./extensao_vetor.sh "$CONTAINER_PG" "$PG_NAME" "$PG_SUPER_USER" "$PG_SUPER_PASS"; then
-            echo -e "${YELLOW}⚠️ extensao_vetor.sh falhou (provável bug :'dbname'). Aplicando extensões diretamente...${RESET}"
+            echo -e "${YELLOW}⚠️ extensao_vetor.sh falhou. Aplicando extensões diretamente...${RESET}"
             aplicar_extensoes_direto
         fi
+        docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" \
+            -c 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";'
     else
         echo -e "${YELLOW}⏭️ Pulando execução de extensões.${RESET}"
     fi
@@ -274,22 +279,6 @@ else
     echo -e "${YELLOW}⚠️ extensao_vetor.sh não encontrado. Aplicando extensões diretamente...${RESET}"
     aplicar_extensoes_direto
 fi
-# ---------------------------------------------------------------
-
-# --- TRANSFERINDO POSSE DAS EXTENSÕES ---
-echo -e "${YELLOW}⚙️ Ajustando permissões das extensões para o usuário: $PG_USER_APP${RESET}"
-docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
-DO \$\$
-DECLARE
-  ext record;
-BEGIN
-  FOR ext IN SELECT extname FROM pg_extension WHERE extname IN ('vector', 'uuid-ossp') LOOP
-    EXECUTE format('ALTER EXTENSION %I OWNER TO %I', ext.extname, '$PG_USER_APP');
-  END LOOP;
-END
-\$\$;
-SQL
 
 echo -e "\n⏳ Restaurando: $(basename "$ARQUIVO_PARA_RESTAURAR")"
 if head -c 5 "$ARQUIVO_PARA_RESTAURAR" | grep -q "PGDMP"; then

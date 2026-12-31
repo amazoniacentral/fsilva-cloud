@@ -23,7 +23,7 @@ selecionar_container() {
     mapfile -t containers < <(
         docker ps --format "{{.Names}}" \
         | grep "^${prefixo}" \
-        | grep -i "$pattern" || true
+        | grep -E -i "$pattern" || true
     )
 
     if [ ${#containers[@]} -eq 0 ]; then
@@ -108,10 +108,16 @@ fi
 PROJETO_PREFIX="${PROJETOS[$((p_idx-1))]}"
 
 # CONTAINERS
-CONTAINER_APP=$(selecionar_container "django\|n8n" "$PROJETO_PREFIX" "App/Serviço")
+CONTAINER_APP=$(selecionar_container "django|n8n" "$PROJETO_PREFIX" "App/Serviço")
 CONTAINER_PG=$(selecionar_container "postgres" "$PROJETO_PREFIX" "PostgreSQL")
-CONTAINER_CELERY=$(selecionar_container "worker" "$PROJETO_PREFIX" "Celery Worker" false)
-CONTAINER_BEAT=$(selecionar_container "beat" "$PROJETO_PREFIX" "Celery Beat" false)
+
+if [[ "$CONTAINER_APP" == *"django"* ]]; then
+    CONTAINER_CELERY=$(selecionar_container "celery.*worker" "$PROJETO_PREFIX" "Celery Worker" false)
+    CONTAINER_BEAT=$(selecionar_container "celery.*beat" "$PROJETO_PREFIX" "Celery Beat" false)
+else
+    CONTAINER_CELERY=""
+    CONTAINER_BEAT=""
+fi
 
 # ORIGEM DO DIRETÓRIO DE BACKUP (VOLUME DOCKER OU DIRETÓRIO DO HOST)
 echo -e "\n${YELLOW}Origem do diretório de backup:${RESET}"

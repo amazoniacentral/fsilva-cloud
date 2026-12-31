@@ -84,10 +84,45 @@ extrair_credenciais() {
     fi
 }
 
+ajustar_posse_db() {
+    local db_alvo=$1
+    echo -e "\n${YELLOW}⚙️ Corrigindo posse de tabelas, views, matviews e sequences em $db_alvo para: $PG_USER_APP${RESET}"
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$db_alvo" <<SQL
+ALTER DATABASE "$db_alvo" OWNER TO "$PG_USER_APP";
+ALTER SCHEMA public OWNER TO "$PG_USER_APP";
+GRANT ALL PRIVILEGES ON SCHEMA public TO "$PG_USER_APP";
+
+DO \$\$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER TABLE public.%I OWNER TO %I', r.tablename, '$PG_USER_APP');
+  END LOOP;
+  FOR r IN SELECT viewname FROM pg_views WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER VIEW public.%I OWNER TO %I', r.viewname, '$PG_USER_APP');
+  END LOOP;
+  FOR r IN SELECT matviewname FROM pg_matviews WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', r.matviewname, '$PG_USER_APP');
+  END LOOP;
+  FOR r IN SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', r.sequencename, '$PG_USER_APP');
+  END LOOP;
+END
+\$\$;
+
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "$PG_USER_APP";
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "$PG_USER_APP";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "$PG_USER_APP";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "$PG_USER_APP";
+SQL
+}
+
 clear
 
 echo -e "${CYAN}================================================================${RESET}"
-echo -e "${YELLOW}           RESTAURAÇÃO DINÂMICA - SGN CLOUD${RESET}"
+echo -e "${YELLOW}       RESTAURAÇÃO DINÂMICA (BANCO _teste) - SGN CLOUD${RESET}"
 echo -e "${CYAN}================================================================${RESET}"
 
 # IDENTIFICAÇÃO DOS PROJETOS
@@ -117,6 +152,62 @@ if [[ "$CONTAINER_APP" == *"django"* ]]; then
 else
     CONTAINER_CELERY=""
     CONTAINER_BEAT=""
+fi
+
+# EXTRAI CREDENCIAIS E VERIFICA BANCO DE TESTE EXISTENTE
+extrair_credenciais "$CONTAINER_APP"
+PG_TARGET_DB="${PG_NAME}_teste"
+
+PG_SUPER_USER=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_USER=" | cut -d'=' -f2 | tr -d '\r' || true)
+PG_SUPER_USER="${PG_SUPER_USER:-postgres}"
+PG_SUPER_PASS=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_PASSWORD=" | cut -d'=' -f2 | tr -d '\r' || true)
+
+TEST_DB_EXISTS=$(docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+    psql -tAc "SELECT 1 FROM pg_database WHERE datname = '${PG_TARGET_DB}';" -U "$PG_SUPER_USER" -d postgres || true)
+
+if [ "$TEST_DB_EXISTS" = "1" ]; then
+    echo -e "\n${YELLOW}⚠️ O banco de teste '${PG_TARGET_DB}' já existe.${RESET}"
+    read -rp "Deseja clonar '${PG_TARGET_DB}' para o banco original '${PG_NAME}'? (s/n): " CONFIRMA_CLONE
+    if [[ "$CONFIRMA_CLONE" =~ ^[Ss]$ ]]; then
+        echo -e "\n🚀 Parando serviços para promover ${PG_TARGET_DB} -> ${PG_NAME}..."
+        docker stop "$CONTAINER_APP" >/dev/null || true
+        [ -n "$CONTAINER_CELERY" ] && docker stop "$CONTAINER_CELERY" >/dev/null || true
+        [ -n "$CONTAINER_BEAT" ] && docker stop "$CONTAINER_BEAT" >/dev/null || true
+
+        echo -e "\n🧨 Encerrando conexões e recriando banco original: ${YELLOW}${PG_NAME}${RESET}"
+        docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres <<SQL
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE datname IN ('${PG_NAME}', '${PG_TARGET_DB}')
+  AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS "${PG_NAME}";
+CREATE DATABASE "${PG_NAME}" OWNER "${PG_USER_APP}";
+SQL
+
+        echo -e "\n⏳ Clonando ${PG_TARGET_DB} -> ${PG_NAME}..."
+        set +e
+        docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+            pg_dump -Fc -U "$PG_SUPER_USER" "$PG_TARGET_DB" \
+            | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+                pg_restore --no-owner --no-privileges -U "$PG_SUPER_USER" -d "$PG_NAME"
+        CLONE_RC=$?
+        set -e
+
+        if [ "$CLONE_RC" -ne 0 ]; then
+            echo -e "${YELLOW}⚠️ Clone encerrou com avisos/erros (exit=${CLONE_RC}), seguindo para ajuste de posse.${RESET}"
+        fi
+
+        ajustar_posse_db "$PG_NAME"
+
+        echo -e "\n🚀 Reiniciando serviços..."
+        docker start "$CONTAINER_APP" >/dev/null || true
+        [ -n "$CONTAINER_CELERY" ] && docker start "$CONTAINER_CELERY" >/dev/null || true
+        [ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
+
+        echo -e "\n${GREEN}🏁 CLONE CONCLUÍDO: ${PG_TARGET_DB} -> ${PG_NAME}!${RESET}"
+        exit 0
+    fi
 fi
 
 # ORIGEM DO DIRETÓRIO DE BACKUP (VOLUME DOCKER OU DIRETÓRIO DO HOST)
@@ -204,47 +295,23 @@ else
     exit 1
 fi
 
-# APLICA EXTRAÇÃO DE CREDENCIAIS
-extrair_credenciais "$CONTAINER_APP"
-
-PG_SUPER_USER=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_USER=" | cut -d'=' -f2 | tr -d '\r' || true)
-PG_SUPER_USER="${PG_SUPER_USER:-postgres}"
-PG_SUPER_PASS=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_PASSWORD=" | cut -d'=' -f2 | tr -d '\r' || true)
-
-parar_servicos() {
-    echo -e "\n🚀 Parando serviços..."
-    docker stop "$CONTAINER_APP" >/dev/null || true
-    [ -n "$CONTAINER_CELERY" ] && docker stop "$CONTAINER_CELERY" >/dev/null || true
-    [ -n "$CONTAINER_BEAT" ] && docker stop "$CONTAINER_BEAT" >/dev/null || true
-}
-
-reiniciar_servicos() {
-    echo -e "\n🚀 Reiniciando serviços..."
-    docker start "$CONTAINER_APP" >/dev/null || true
-    [ -n "$CONTAINER_CELERY" ] && docker start "$CONTAINER_CELERY" >/dev/null || true
-    [ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
-}
-
-trap reiniciar_servicos EXIT
-
-parar_servicos
-
-echo -e "\n🧨 Encerrando conexões e recriando banco: ${YELLOW}$PG_NAME${RESET}"
+echo -e "\n🛡️ Banco original preservado: ${GREEN}${PG_NAME}${RESET}"
+echo -e "🧨 Encerrando conexões e recriando banco de teste: ${YELLOW}${PG_TARGET_DB}${RESET}"
 docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
     psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres <<SQL
 SELECT pg_terminate_backend(pid)
 FROM pg_stat_activity
-WHERE datname = '${PG_NAME}'
+WHERE datname = '${PG_TARGET_DB}'
   AND pid <> pg_backend_pid();
-DROP DATABASE IF EXISTS "${PG_NAME}";
-CREATE DATABASE "${PG_NAME}" OWNER "${PG_USER_APP}";
+DROP DATABASE IF EXISTS "${PG_TARGET_DB}";
+CREATE DATABASE "${PG_TARGET_DB}" OWNER "${PG_USER_APP}";
 SQL
 
 # --- EXTENSÕES (COM FALLBACK SE extensao_vetor.sh FALHAR) ---
 aplicar_extensoes_direto() {
-    echo -e "${YELLOW}⚙️ Aplicando extensões diretamente em $PG_NAME...${RESET}"
+    echo -e "${YELLOW}⚙️ Aplicando extensões diretamente em $PG_TARGET_DB...${RESET}"
     docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_TARGET_DB" <<SQL
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE EXTENSION IF NOT EXISTS unaccent;
 CREATE EXTENSION IF NOT EXISTS pg_trgm;
@@ -257,12 +324,12 @@ if [ -f "./extensao_vetor.sh" ]; then
     read -rp "⚙️ Executar script de extensões './extensao_vetor.sh'? (s/n): " CONFIRMA_EXT
     if [[ "$CONFIRMA_EXT" =~ ^[Ss]$ ]]; then
         echo -e "${YELLOW}Executando script de extensões...${RESET}"
-        if ! bash ./extensao_vetor.sh "$CONTAINER_PG" "$PG_NAME" "$PG_SUPER_USER" "$PG_SUPER_PASS"; then
+        if ! bash ./extensao_vetor.sh "$CONTAINER_PG" "$PG_TARGET_DB" "$PG_SUPER_USER" "$PG_SUPER_PASS"; then
             echo -e "${YELLOW}⚠️ extensao_vetor.sh falhou. Aplicando extensões diretamente...${RESET}"
             aplicar_extensoes_direto
         fi
         docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" \
+            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_TARGET_DB" \
             -c 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";'
         EXT_RODADO=true
     else
@@ -277,39 +344,39 @@ fi
 # Evita conflito de funcao duplicada ao restaurar dump customizado
 if [ "$EXT_RODADO" = true ]; then
     docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_TARGET_DB" \
         -c "DROP FUNCTION IF EXISTS public.immutable_unaccent(text);"
 fi
 
-echo -e "\n⏳ Restaurando: $(basename "$ARQUIVO_PARA_RESTAURAR")"
+echo -e "\n⏳ Restaurando $(basename "$ARQUIVO_PARA_RESTAURAR") em ${YELLOW}${PG_TARGET_DB}${RESET}"
 set +e
 if head -c 5 "$ARQUIVO_PARA_RESTAURAR" | grep -q "PGDMP"; then
     docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-        pg_restore -U "$PG_SUPER_USER" -d "$PG_NAME" --no-owner --no-privileges \
+        pg_restore -U "$PG_SUPER_USER" -d "$PG_TARGET_DB" --no-owner --no-privileges \
         < "$ARQUIVO_PARA_RESTAURAR"
     RESTORE_RC=$?
 elif [[ "$ARQUIVO_PARA_RESTAURAR" == *.gz ]]; then
     gunzip -c "$ARQUIVO_PARA_RESTAURAR" \
         | sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' \
         | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            psql -U "$PG_SUPER_USER" -d "$PG_NAME"
+            psql -U "$PG_SUPER_USER" -d "$PG_TARGET_DB"
     RESTORE_RC=$?
 else
     sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' "$ARQUIVO_PARA_RESTAURAR" \
         | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            psql -U "$PG_SUPER_USER" -d "$PG_NAME"
+            psql -U "$PG_SUPER_USER" -d "$PG_TARGET_DB"
     RESTORE_RC=$?
 fi
 set -e
 
 if [ "$RESTORE_RC" -ne 0 ]; then
-    echo -e "${YELLOW}⚠️ Restore encerrou com avisos/erros (exit=${RESTORE_RC}), seguindo para pós-ajuste (igual ao clone de teste).${RESET}"
+    echo -e "${YELLOW}⚠️ Restore encerrou com avisos/erros (exit=${RESTORE_RC}), seguindo para pós-ajuste.${RESET}"
 fi
 
 # Garante immutable_unaccent apos restore se o extensao_vetor.sh foi usado
 if [ "$EXT_RODADO" = true ]; then
     docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<'SQL'
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_TARGET_DB" <<'SQL'
 CREATE OR REPLACE FUNCTION public.immutable_unaccent(text)
 RETURNS text
 LANGUAGE sql
@@ -320,37 +387,6 @@ $$;
 SQL
 fi
 
-# --- FIX FINAL: CORRIGINDO POSSE DE TODOS OS OBJETOS DO SCHEMA PUBLIC ---
-echo -e "\n${YELLOW}⚙️ Corrigindo posse de tabelas, views, matviews e sequences para: $PG_USER_APP${RESET}"
-docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
-ALTER DATABASE "$PG_NAME" OWNER TO "$PG_USER_APP";
-ALTER SCHEMA public OWNER TO "$PG_USER_APP";
-GRANT ALL PRIVILEGES ON SCHEMA public TO "$PG_USER_APP";
+ajustar_posse_db "$PG_TARGET_DB"
 
-DO \$\$
-DECLARE
-  r record;
-BEGIN
-  FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
-    EXECUTE format('ALTER TABLE public.%I OWNER TO %I', r.tablename, '$PG_USER_APP');
-  END LOOP;
-  FOR r IN SELECT viewname FROM pg_views WHERE schemaname = 'public' LOOP
-    EXECUTE format('ALTER VIEW public.%I OWNER TO %I', r.viewname, '$PG_USER_APP');
-  END LOOP;
-  FOR r IN SELECT matviewname FROM pg_matviews WHERE schemaname = 'public' LOOP
-    EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', r.matviewname, '$PG_USER_APP');
-  END LOOP;
-  FOR r IN SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LOOP
-    EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', r.sequencename, '$PG_USER_APP');
-  END LOOP;
-END
-\$\$;
-
-GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "$PG_USER_APP";
-GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "$PG_USER_APP";
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "$PG_USER_APP";
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "$PG_USER_APP";
-SQL
-
-echo -e "\n${GREEN}🏁 PROCESSO FINALIZADO!${RESET}"
+echo -e "\n${GREEN}🏁 PROCESSO FINALIZADO! Banco restaurado em: ${PG_TARGET_DB}${RESET}"

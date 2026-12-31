@@ -229,24 +229,15 @@ trap reiniciar_servicos EXIT
 
 parar_servicos
 
-# Garante que o banco existe antes de limpar/restaurar
-DB_EXISTS=$(docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-    psql -tAc "SELECT 1 FROM pg_database WHERE datname = '${PG_NAME}';" -U "$PG_SUPER_USER" -d postgres || true)
-if [ "$DB_EXISTS" != "1" ]; then
-    echo -e "\n🆕 Criando banco: ${YELLOW}$PG_NAME${RESET}"
-    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres \
-        -c "CREATE DATABASE \"${PG_NAME}\" OWNER \"${PG_USER_APP}\";"
-fi
-
-echo -e "\n🧹 Limpando banco: ${YELLOW}$PG_NAME${RESET}"
+echo -e "\n🧨 Encerrando conexões e recriando banco: ${YELLOW}$PG_NAME${RESET}"
 docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
-DROP SCHEMA IF EXISTS public CASCADE;
-CREATE SCHEMA public;
-ALTER SCHEMA public OWNER TO "$PG_USER_APP";
-GRANT ALL ON SCHEMA public TO "$PG_USER_APP";
-GRANT ALL ON SCHEMA public TO public;
+    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres <<SQL
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE datname = '${PG_NAME}'
+  AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS "${PG_NAME}";
+CREATE DATABASE "${PG_NAME}" OWNER "${PG_USER_APP}";
 SQL
 
 # --- EXTENSÕES (COM FALLBACK SE extensao_vetor.sh FALHAR) ---

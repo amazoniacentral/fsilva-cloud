@@ -261,6 +261,7 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 SQL
 }
 
+EXT_RODADO=false
 if [ -f "./extensao_vetor.sh" ]; then
     read -rp "⚙️ Executar script de extensões './extensao_vetor.sh'? (s/n): " CONFIRMA_EXT
     if [[ "$CONFIRMA_EXT" =~ ^[Ss]$ ]]; then
@@ -272,12 +273,21 @@ if [ -f "./extensao_vetor.sh" ]; then
         docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
             psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" \
             -c 'CREATE EXTENSION IF NOT EXISTS "uuid-ossp";'
+        EXT_RODADO=true
     else
         echo -e "${YELLOW}⏭️ Pulando execução de extensões.${RESET}"
     fi
 else
     echo -e "${YELLOW}⚠️ extensao_vetor.sh não encontrado. Aplicando extensões diretamente...${RESET}"
     aplicar_extensoes_direto
+    EXT_RODADO=true
+fi
+
+# Evita conflito de funcao duplicada ao restaurar dump customizado
+if [ "$EXT_RODADO" = true ]; then
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" \
+        -c "DROP FUNCTION IF EXISTS public.immutable_unaccent(text);"
 fi
 
 echo -e "\n⏳ Restaurando: $(basename "$ARQUIVO_PARA_RESTAURAR")"
@@ -294,6 +304,20 @@ else
     sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' "$ARQUIVO_PARA_RESTAURAR" \
         | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
             psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME"
+fi
+
+# Garante immutable_unaccent apos restore se o extensao_vetor.sh foi usado
+if [ "$EXT_RODADO" = true ]; then
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<'SQL'
+CREATE OR REPLACE FUNCTION public.immutable_unaccent(text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+AS $$
+    SELECT public.unaccent('public.unaccent', $1);
+$$;
+SQL
 fi
 
 # --- FIX FINAL: CORRIGINDO POSSE DE TODOS OS OBJETOS DO SCHEMA PUBLIC ---

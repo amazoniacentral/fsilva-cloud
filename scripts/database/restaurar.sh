@@ -49,6 +49,60 @@ selecionar_container() {
     fi
 }
 
+selecionar_container_qualquer() {
+    local -a projetos
+    mapfile -t projetos < <(docker ps --format "{{.Names}}" | cut -d'-' -f1 | sort -u)
+
+    if [ ${#projetos[@]} -eq 0 ]; then
+        echo -e "${RED}❌ Nenhum projeto Docker identificado.${RESET}" >&2
+        exit 1
+    fi
+
+    echo -e "\n${YELLOW}Selecione o Projeto para abrir o container:${RESET}" >&2
+    for i in "${!projetos[@]}"; do
+        echo "$((i+1))) ${projetos[$i]}" >&2
+    done
+    local p_idx
+    read -rp "Projeto: " p_idx < /dev/tty
+    if [[ ! "$p_idx" =~ ^[0-9]+$ ]] || [ "$p_idx" -lt 1 ] || [ "$p_idx" -gt "${#projetos[@]}" ]; then
+        echo -e "${RED}Opção inválida.${RESET}" >&2
+        exit 1
+    fi
+    local prefixo="${projetos[$((p_idx-1))]}"
+
+    local -a containers
+    mapfile -t containers < <(docker ps --format "{{.Names}}" | grep "^${prefixo}" || true)
+    if [ ${#containers[@]} -eq 0 ]; then
+        mapfile -t containers < <(docker ps --format "{{.Names}}")
+    fi
+
+    if [ ${#containers[@]} -eq 0 ]; then
+        echo -e "${RED}❌ Nenhum container rodando encontrado.${RESET}" >&2
+        exit 1
+    fi
+
+    echo -e "\n${YELLOW}Selecione o container:${RESET}" >&2
+    for i in "${!containers[@]}"; do
+        echo "$((i+1))) ${containers[$i]}" >&2
+    done
+    local c_idx
+    read -rp "Container: " c_idx < /dev/tty
+    if [[ ! "$c_idx" =~ ^[0-9]+$ ]] || [ "$c_idx" -lt 1 ] || [ "$c_idx" -gt "${#containers[@]}" ]; then
+        echo -e "${RED}Opção inválida.${RESET}" >&2
+        exit 1
+    fi
+    echo "${containers[$((c_idx-1))]}"
+}
+
+abrir_shell_teste_com_seletor() {
+    local url_teste=$1
+    local db_teste=$2
+    local container_alvo
+    container_alvo=$(selecionar_container_qualquer)
+    echo -e "\n🐚 Abrindo shell em ${CYAN}${container_alvo}${RESET} conectado em ${YELLOW}${db_teste}${RESET}..."
+    exec docker exec -it -e "DATABASE_URL=${url_teste}" "$container_alvo" sh
+}
+
 # FUNÇÃO DE EXTRAÇÃO DE CREDENCIAIS
 extrair_credenciais() {
     local container_nome=$1
@@ -165,18 +219,17 @@ executar_teste_migrate() {
     local port_teste="${PG_PORT_APP:-5432}"
     local url_teste="postgresql://${PG_USER_APP}:${PG_PASS_APP}@${host_teste}:${port_teste}/${db_teste}"
 
-    echo -e "\n🧪 Conexão de teste preparada em ${CYAN}${CONTAINER_APP}${RESET}:"
+    echo -e "\n🧪 Conexão de teste preparada:"
     echo -e "   DATABASE_URL=${url_teste}"
     echo -e "\n${YELLOW}O que deseja fazer agora?${RESET}"
     echo "1) Executar migrate (e check) no banco de teste"
-    echo "2) Apenas abrir o container conectado ao banco de teste"
+    echo "2) Selecionar projeto/container e abrir conectado ao banco de teste"
     echo "3) Cancelar"
     read -rp "Escolha (1, 2 ou 3): " ACAO_TESTE
 
     case "$ACAO_TESTE" in
         2)
-            echo -e "\n🐚 Abrindo shell em ${CYAN}${CONTAINER_APP}${RESET} conectado em ${YELLOW}${db_teste}${RESET}..."
-            exec docker exec -it -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" sh
+            abrir_shell_teste_com_seletor "$url_teste" "$db_teste"
             ;;
         3)
             echo -e "${YELLOW}⏭️ Teste cancelado.${RESET}"
@@ -198,9 +251,9 @@ executar_teste_migrate() {
 
     if [ "$rc" -ne 0 ]; then
         echo -e "${RED}❌ Falha no migrate de teste (exit=${rc}). Banco original '${PG_NAME}' intacto.${RESET}"
-        read -rp "Deseja abrir shell interativo no container com essa DATABASE_URL para inspecionar? (s/n): " ABRIR_SHELL
+        read -rp "Deseja selecionar projeto/container e abrir shell com essa DATABASE_URL para inspecionar? (s/n): " ABRIR_SHELL
         if [[ "$ABRIR_SHELL" =~ ^[Ss]$ ]]; then
-            exec docker exec -it -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" sh
+            abrir_shell_teste_com_seletor "$url_teste" "$db_teste"
         fi
         return "$rc"
     fi
@@ -210,9 +263,9 @@ executar_teste_migrate() {
         python manage.py check --database default
 
     echo -e "${GREEN}✅ Teste de migrate concluído com sucesso em ${db_teste}!${RESET}"
-    read -rp "Deseja abrir shell interativo conectado em '${db_teste}'? (s/n): " ABRIR_SHELL
+    read -rp "Deseja selecionar projeto/container e abrir shell conectado em '${db_teste}'? (s/n): " ABRIR_SHELL
     if [[ "$ABRIR_SHELL" =~ ^[Ss]$ ]]; then
-        exec docker exec -it -e "DATABASE_URL=${url_teste}" "$CONTAINER_APP" sh
+        abrir_shell_teste_com_seletor "$url_teste" "$db_teste"
     fi
 }
 

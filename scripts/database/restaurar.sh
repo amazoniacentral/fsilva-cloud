@@ -229,6 +229,16 @@ trap reiniciar_servicos EXIT
 
 parar_servicos
 
+# Garante que o banco existe antes de limpar/restaurar
+DB_EXISTS=$(docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+    psql -tAc "SELECT 1 FROM pg_database WHERE datname = '${PG_NAME}';" -U "$PG_SUPER_USER" -d postgres || true)
+if [ "$DB_EXISTS" != "1" ]; then
+    echo -e "\n🆕 Criando banco: ${YELLOW}$PG_NAME${RESET}"
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres \
+        -c "CREATE DATABASE \"${PG_NAME}\" OWNER \"${PG_USER_APP}\";"
+fi
+
 echo -e "\n🧹 Limpando banco: ${YELLOW}$PG_NAME${RESET}"
 docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
     psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
@@ -239,20 +249,32 @@ GRANT ALL ON SCHEMA public TO "$PG_USER_APP";
 GRANT ALL ON SCHEMA public TO public;
 SQL
 
-# --- CHAMADA DO SCRIPT DE EXTENSÕES (COM CONFIRMAÇÃO) ---
+# --- EXTENSÕES (COM FALLBACK SE extensao_vetor.sh FALHAR) ---
+aplicar_extensoes_direto() {
+    echo -e "${YELLOW}⚙️ Aplicando extensões diretamente em $PG_NAME...${RESET}"
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+SQL
+}
+
 if [ -f "./extensao_vetor.sh" ]; then
     read -rp "⚙️ Executar script de extensões './extensao_vetor.sh'? (s/n): " CONFIRMA_EXT
     if [[ "$CONFIRMA_EXT" =~ ^[Ss]$ ]]; then
         echo -e "${YELLOW}Executando script de extensões...${RESET}"
-        bash ./extensao_vetor.sh "$CONTAINER_PG" "$PG_NAME" "$PG_SUPER_USER" "$PG_SUPER_PASS"
+        if ! bash ./extensao_vetor.sh "$CONTAINER_PG" "$PG_NAME" "$PG_SUPER_USER" "$PG_SUPER_PASS"; then
+            echo -e "${YELLOW}⚠️ extensao_vetor.sh falhou (provável bug :'dbname'). Aplicando extensões diretamente...${RESET}"
+            aplicar_extensoes_direto
+        fi
     else
         echo -e "${YELLOW}⏭️ Pulando execução de extensões.${RESET}"
     fi
 else
-    echo -e "${RED}❌ Arquivo extensao_vetor.sh não encontrado no diretório!${RESET}"
-    exit 1
+    echo -e "${YELLOW}⚠️ extensao_vetor.sh não encontrado. Aplicando extensões diretamente...${RESET}"
+    aplicar_extensoes_direto
 fi
-# --------------------------------------------------------
+# ---------------------------------------------------------------
 
 # --- TRANSFERINDO POSSE DAS EXTENSÕES ---
 echo -e "${YELLOW}⚙️ Ajustando permissões das extensões para o usuário: $PG_USER_APP${RESET}"

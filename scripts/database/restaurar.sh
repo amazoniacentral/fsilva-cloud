@@ -77,6 +77,11 @@ extrair_credenciais() {
         echo -e "${RED}❌ Não foi possível identificar tipo de aplicação em $container_nome${RESET}"
         exit 1
     fi
+
+    if [[ ! "$PG_USER_APP" =~ ^[a-zA-Z0-9_]+$ ]] || [[ ! "$PG_NAME" =~ ^[a-zA-Z0-9_]+$ ]]; then
+        echo -e "${RED}❌ Identificador inválido em PG_USER_APP ou PG_NAME.${RESET}"
+        exit 1
+    fi
 }
 
 clear
@@ -196,16 +201,37 @@ fi
 # APLICA EXTRAÇÃO DE CREDENCIAIS
 extrair_credenciais "$CONTAINER_APP"
 
-PG_SUPER_USER=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_USER=" | cut -d'=' -f2 || echo "postgres")
-PG_SUPER_PASS=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_PASSWORD=" | cut -d'=' -f2 || true)
+PG_SUPER_USER=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_USER=" | cut -d'=' -f2 | tr -d '\r' || true)
+PG_SUPER_USER="${PG_SUPER_USER:-postgres}"
+PG_SUPER_PASS=$(docker exec "$CONTAINER_PG" env | grep "^POSTGRES_PASSWORD=" | cut -d'=' -f2 | tr -d '\r' || true)
 
-echo -e "\n🚀 Parando serviços..."
-docker stop "$CONTAINER_APP" >/dev/null || true
-[ -n "$CONTAINER_CELERY" ] && docker stop "$CONTAINER_CELERY" >/dev/null || true
-[ -n "$CONTAINER_BEAT" ] && docker stop "$CONTAINER_BEAT" >/dev/null || true
+parar_servicos() {
+    echo -e "\n🚀 Parando serviços..."
+    docker stop "$CONTAINER_APP" >/dev/null || true
+    [ -n "$CONTAINER_CELERY" ] && docker stop "$CONTAINER_CELERY" >/dev/null || true
+    [ -n "$CONTAINER_BEAT" ] && docker stop "$CONTAINER_BEAT" >/dev/null || true
+}
+
+reiniciar_servicos() {
+    echo -e "\n🚀 Reiniciando serviços..."
+    docker start "$CONTAINER_APP" >/dev/null || true
+    [ -n "$CONTAINER_CELERY" ] && docker start "$CONTAINER_CELERY" >/dev/null || true
+    [ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
+}
+
+trap reiniciar_servicos EXIT
+
+parar_servicos
 
 echo -e "\n🧹 Limpando banco: ${YELLOW}$PG_NAME${RESET}"
-docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" psql -U "$PG_SUPER_USER" -d "$PG_NAME" -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public; ALTER SCHEMA public OWNER TO \"$PG_USER_APP\"; GRANT ALL ON SCHEMA public TO \"$PG_USER_APP\"; GRANT ALL ON SCHEMA public TO public;"
+docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
+DROP SCHEMA IF EXISTS public CASCADE;
+CREATE SCHEMA public;
+ALTER SCHEMA public OWNER TO "$PG_USER_APP";
+GRANT ALL ON SCHEMA public TO "$PG_USER_APP";
+GRANT ALL ON SCHEMA public TO public;
+SQL
 
 # --- CHAMADA DO SCRIPT DE EXTENSÕES (COM CONFIRMAÇÃO) ---
 if [ -f "./extensao_vetor.sh" ]; then
@@ -222,31 +248,75 @@ else
 fi
 # --------------------------------------------------------
 
-# --- CORREÇÃO: TRANSFERINDO POSSE DAS EXTENSÕES ---
+# --- TRANSFERINDO POSSE DAS EXTENSÕES ---
 echo -e "${YELLOW}⚙️ Ajustando permissões das extensões para o usuário: $PG_USER_APP${RESET}"
-docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" psql -U "$PG_SUPER_USER" -d "$PG_NAME" -c \
-    "ALTER EXTENSION vector OWNER TO \"$PG_USER_APP\"; ALTER EXTENSION \"uuid-ossp\" OWNER TO \"$PG_USER_APP\";" 2>/dev/null || true
-# --------------------------------------------------
+docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
+DO \$\$
+DECLARE
+  ext record;
+BEGIN
+  FOR ext IN SELECT extname FROM pg_extension WHERE extname IN ('vector', 'uuid-ossp') LOOP
+    EXECUTE format('ALTER EXTENSION %I OWNER TO %I', ext.extname, '$PG_USER_APP');
+  END LOOP;
+END
+\$\$;
+SQL
 
 echo -e "\n⏳ Restaurando: $(basename "$ARQUIVO_PARA_RESTAURAR")"
-# RESTAURAÇÃO COM --role PARA DEFINIR O DONO AUTOMATICAMENTE
 if head -c 5 "$ARQUIVO_PARA_RESTAURAR" | grep -q "PGDMP"; then
-    cat "$ARQUIVO_PARA_RESTAURAR" | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" pg_restore -U "$PG_SUPER_USER" -d "$PG_NAME" --no-owner --no-privileges --role="$PG_USER_APP"
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        pg_restore -U "$PG_SUPER_USER" -d "$PG_NAME" --no-owner --no-privileges --exit-on-error \
+        < "$ARQUIVO_PARA_RESTAURAR"
 elif [[ "$ARQUIVO_PARA_RESTAURAR" == *.gz ]]; then
-    gunzip -c "$ARQUIVO_PARA_RESTAURAR" | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" psql -U "$PG_SUPER_USER" -d "$PG_NAME"
+    gunzip -c "$ARQUIVO_PARA_RESTAURAR" \
+        | sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' \
+        | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME"
 else
-    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" psql -U "$PG_SUPER_USER" -d "$PG_NAME" < "$ARQUIVO_PARA_RESTAURAR"
+    sed -E '/^ALTER (TABLE|VIEW|MATERIALIZED VIEW|SEQUENCE|FUNCTION|SCHEMA|DATABASE|EXTENSION|TYPE|DOMAIN) .* OWNER TO /d' "$ARQUIVO_PARA_RESTAURAR" \
+        | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME"
 fi
 
-# --- FIX FINAL: CORRIGINDO POSSE DAS TABELAS (GARANTIA) ---
-echo -e "\n${YELLOW}⚙️ Corrigindo posse das tabelas para o usuário: $PG_USER_APP${RESET}"
-docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" psql -U "$PG_SUPER_USER" -d "$PG_NAME" -c \
-    "DO \$\$ DECLARE r RECORD; BEGIN FOR r IN (SELECT tablename FROM pg_tables WHERE schemaname = 'public') LOOP EXECUTE 'ALTER TABLE public.' || quote_ident(r.tablename) || ' OWNER TO \"$PG_USER_APP\"'; END LOOP; END \$\$;" 2>/dev/null || true
-# ----------------------------------------------------------
+# --- FIX FINAL: CORRIGINDO POSSE DE TODOS OS OBJETOS DO SCHEMA PUBLIC ---
+echo -e "\n${YELLOW}⚙️ Corrigindo posse de tabelas, views, matviews e sequences para: $PG_USER_APP${RESET}"
+docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+    psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d "$PG_NAME" <<SQL
+ALTER DATABASE "$PG_NAME" OWNER TO "$PG_USER_APP";
+ALTER SCHEMA public OWNER TO "$PG_USER_APP";
+GRANT ALL PRIVILEGES ON SCHEMA public TO "$PG_USER_APP";
 
-echo -e "\n🚀 Reiniciando serviços..."
-docker start "$CONTAINER_APP" >/dev/null || true
-[ -n "$CONTAINER_CELERY" ] && docker start "$CONTAINER_CELERY" >/dev/null || true
-[ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
+DO \$\$
+DECLARE
+  r record;
+BEGIN
+  FOR r IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER TABLE public.%I OWNER TO %I', r.tablename, '$PG_USER_APP');
+  END LOOP;
+  FOR r IN SELECT viewname FROM pg_views WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER VIEW public.%I OWNER TO %I', r.viewname, '$PG_USER_APP');
+  END LOOP;
+  FOR r IN SELECT matviewname FROM pg_matviews WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER MATERIALIZED VIEW public.%I OWNER TO %I', r.matviewname, '$PG_USER_APP');
+  END LOOP;
+  FOR r IN SELECT sequencename FROM pg_sequences WHERE schemaname = 'public' LOOP
+    EXECUTE format('ALTER SEQUENCE public.%I OWNER TO %I', r.sequencename, '$PG_USER_APP');
+  END LOOP;
+END
+\$\$;
+
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "$PG_USER_APP";
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "$PG_USER_APP";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "$PG_USER_APP";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "$PG_USER_APP";
+SQL
+
+# --- CHECK PÓS-RESTAURAÇÃO (DJANGO) ---
+if [[ "$CONTAINER_APP" == *"django"* ]]; then
+    echo -e "\n🔎 Conferindo migrações pendentes e integridade no Django..."
+    docker exec "$CONTAINER_APP" python manage.py showmigrations --plan | grep -E '^\s*\[ \]' || echo -e "${GREEN}✅ Nenhuma migração pendente.${RESET}"
+    docker exec "$CONTAINER_APP" python manage.py check --database default
+fi
 
 echo -e "\n${GREEN}🏁 PROCESSO FINALIZADO!${RESET}"

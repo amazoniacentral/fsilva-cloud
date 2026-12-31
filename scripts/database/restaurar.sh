@@ -124,6 +124,35 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "$PG_USER_AP
 SQL
 }
 
+excluir_banco_teste() {
+    local db_teste=$1
+    local existe
+    existe=$(docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -tAc "SELECT 1 FROM pg_database WHERE datname = '${db_teste}';" -U "$PG_SUPER_USER" -d postgres || true)
+
+    if [ "$existe" != "1" ]; then
+        echo -e "${YELLOW}⚠️ O banco de teste '${db_teste}' não existe.${RESET}"
+        return 0
+    fi
+
+    read -rp "🗑️ Confirma excluir permanentemente o banco de teste '${db_teste}'? (s/n): " CONFIRMA_DEL
+    if [[ ! "$CONFIRMA_DEL" =~ ^[Ss]$ ]]; then
+        echo -e "${YELLOW}⏭️ Exclusão cancelada.${RESET}"
+        return 0
+    fi
+
+    echo -e "\n🧨 Encerrando conexões e removendo banco de teste: ${RED}${db_teste}${RESET}"
+    docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+        psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres <<SQL
+SELECT pg_terminate_backend(pid)
+FROM pg_stat_activity
+WHERE datname = '${db_teste}'
+  AND pid <> pg_backend_pid();
+DROP DATABASE IF EXISTS "${db_teste}";
+SQL
+    echo -e "${GREEN}✅ Banco de teste '${db_teste}' excluído. Original '${PG_NAME}' intacto.${RESET}"
+}
+
 executar_teste_migrate() {
     local db_teste=$1
 
@@ -235,16 +264,22 @@ TEST_DB_EXISTS=$(docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
 
 if [ "$TEST_DB_EXISTS" = "1" ]; then
     echo -e "\n${YELLOW}⚠️ O banco de teste '${PG_TARGET_DB}' já existe.${RESET}"
-    read -rp "Deseja clonar '${PG_TARGET_DB}' para o banco original '${PG_NAME}'? (s/n): " CONFIRMA_CLONE
-    if [[ "$CONFIRMA_CLONE" =~ ^[Ss]$ ]]; then
-        echo -e "\n🚀 Parando serviços para promover ${PG_TARGET_DB} -> ${PG_NAME}..."
-        docker stop "$CONTAINER_APP" >/dev/null || true
-        [ -n "$CONTAINER_CELERY" ] && docker stop "$CONTAINER_CELERY" >/dev/null || true
-        [ -n "$CONTAINER_BEAT" ] && docker stop "$CONTAINER_BEAT" >/dev/null || true
+    echo "1) Clonar '${PG_TARGET_DB}' para o banco original '${PG_NAME}'"
+    echo "2) Preparar/executar teste (migrate ou abrir shell) em '${PG_TARGET_DB}'"
+    echo "3) Excluir o banco de teste '${PG_TARGET_DB}'"
+    echo "4) Ignorar e restaurar backup novo em '${PG_TARGET_DB}'"
+    read -rp "Escolha (1, 2, 3 ou 4): " ACAO_DB_TESTE
 
-        echo -e "\n🧨 Encerrando conexões e recriando banco original: ${YELLOW}${PG_NAME}${RESET}"
-        docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres <<SQL
+    case "$ACAO_DB_TESTE" in
+        1)
+            echo -e "\n🚀 Parando serviços para promover ${PG_TARGET_DB} -> ${PG_NAME}..."
+            docker stop "$CONTAINER_APP" >/dev/null || true
+            [ -n "$CONTAINER_CELERY" ] && docker stop "$CONTAINER_CELERY" >/dev/null || true
+            [ -n "$CONTAINER_BEAT" ] && docker stop "$CONTAINER_BEAT" >/dev/null || true
+
+            echo -e "\n🧨 Encerrando conexões e recriando banco original: ${YELLOW}${PG_NAME}${RESET}"
+            docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+                psql -v ON_ERROR_STOP=1 -U "$PG_SUPER_USER" -d postgres <<SQL
 SELECT pg_terminate_backend(pid)
 FROM pg_stat_activity
 WHERE datname IN ('${PG_NAME}', '${PG_TARGET_DB}')
@@ -253,35 +288,58 @@ DROP DATABASE IF EXISTS "${PG_NAME}";
 CREATE DATABASE "${PG_NAME}" OWNER "${PG_USER_APP}";
 SQL
 
-        echo -e "\n⏳ Clonando ${PG_TARGET_DB} -> ${PG_NAME}..."
-        set +e
-        docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-            pg_dump -Fc -U "$PG_SUPER_USER" "$PG_TARGET_DB" \
-            | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
-                pg_restore --no-owner --no-privileges -U "$PG_SUPER_USER" -d "$PG_NAME"
-        CLONE_RC=$?
-        set -e
+            echo -e "\n⏳ Clonando ${PG_TARGET_DB} -> ${PG_NAME}..."
+            set +e
+            docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+                pg_dump -Fc -U "$PG_SUPER_USER" "$PG_TARGET_DB" \
+                | docker exec -i -e PGPASSWORD="$PG_SUPER_PASS" "$CONTAINER_PG" \
+                    pg_restore --no-owner --no-privileges -U "$PG_SUPER_USER" -d "$PG_NAME"
+            CLONE_RC=$?
+            set -e
 
-        if [ "$CLONE_RC" -ne 0 ]; then
-            echo -e "${YELLOW}⚠️ Clone encerrou com avisos/erros (exit=${CLONE_RC}), seguindo para ajuste de posse.${RESET}"
-        fi
+            if [ "$CLONE_RC" -ne 0 ]; then
+                echo -e "${YELLOW}⚠️ Clone encerrou com avisos/erros (exit=${CLONE_RC}), seguindo para ajuste de posse.${RESET}"
+            fi
 
-        ajustar_posse_db "$PG_NAME"
+            ajustar_posse_db "$PG_NAME"
 
-        echo -e "\n🚀 Reiniciando serviços..."
-        docker start "$CONTAINER_APP" >/dev/null || true
-        [ -n "$CONTAINER_CELERY" ] && docker start "$CONTAINER_CELERY" >/dev/null || true
-        [ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
+            echo -e "\n🚀 Reiniciando serviços..."
+            docker start "$CONTAINER_APP" >/dev/null || true
+            [ -n "$CONTAINER_CELERY" ] && docker start "$CONTAINER_CELERY" >/dev/null || true
+            [ -n "$CONTAINER_BEAT" ] && docker start "$CONTAINER_BEAT" >/dev/null || true
 
-        echo -e "\n${GREEN}🏁 CLONE CONCLUÍDO: ${PG_TARGET_DB} -> ${PG_NAME}!${RESET}"
-        exit 0
-    fi
+            echo -e "\n${GREEN}🏁 CLONE CONCLUÍDO: ${PG_TARGET_DB} -> ${PG_NAME}!${RESET}"
+            exit 0
+            ;;
+        2)
+            executar_teste_migrate "$PG_TARGET_DB"
+            exit 0
+            ;;
+        3)
+            excluir_banco_teste "$PG_TARGET_DB"
+            exit 0
+            ;;
+        4)
+            ;;
+        *)
+            echo -e "${RED}Opção inválida.${RESET}"
+            exit 1
+            ;;
+    esac
+fi
 
-    read -rp "Deseja preparar/executar o teste em '${PG_TARGET_DB}' agora? (s/n): " RODAR_TESTE_EXISTENTE
-    if [[ "$RODAR_TESTE_EXISTENTE" =~ ^[Ss]$ ]]; then
-        executar_teste_migrate "$PG_TARGET_DB"
-        exit 0
-    fi
+# AÇÃO PRINCIPAL (RESTAURAR OU EXCLUIR BANCO DE TESTE)
+echo -e "\n${YELLOW}Ação principal:${RESET}"
+echo "1) Restaurar backup no banco de teste '${PG_TARGET_DB}'"
+echo "2) Excluir banco de teste '${PG_TARGET_DB}' (se existir)"
+read -rp "Escolha (1 ou 2): " ACAO_PRINCIPAL
+
+if [[ "$ACAO_PRINCIPAL" == "2" ]]; then
+    excluir_banco_teste "$PG_TARGET_DB"
+    exit 0
+elif [[ "$ACAO_PRINCIPAL" != "1" ]]; then
+    echo -e "${RED}Opção inválida.${RESET}"
+    exit 1
 fi
 
 # ORIGEM DO DIRETÓRIO DE BACKUP (VOLUME DOCKER OU DIRETÓRIO DO HOST)

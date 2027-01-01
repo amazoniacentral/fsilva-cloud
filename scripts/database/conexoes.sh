@@ -50,10 +50,36 @@ fi
 
 selected_name="${pool[$((choice - 1))]%%|*}"
 
-# Se passar -c "<sql>", executa e sai; senão abre psql interativo
+# Se passar -c "<sql>", executa e sai direto
 if [ "${1:-}" = "-c" ] && [ -n "${2:-}" ]; then
   query="$2"
-  exec docker exec -it "$selected_name" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" -c "$1"' _ "$query"
+  exec docker exec -i "$selected_name" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" -c "$1"' _ "$query"
 fi
 
-exec docker exec -it "$selected_name" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}"'
+echo ""
+echo "O que você quer fazer em $selected_name?"
+echo "  1) Ver conexões (pg_stat_activity)"
+echo "  2) Entrar no psql interativo"
+read -r -p "Escolha [1/2]: " action
+
+case "${action:-1}" in
+  1)
+    exec docker exec -i "$selected_name" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d postgres -c "
+SELECT
+  COALESCE(datname, '\''<background>'\'') AS db,
+  usename,
+  application_name,
+  state,
+  now() - state_change AS idle_for,
+  left(query, 70) AS query
+FROM pg_stat_activity
+ORDER BY db NULLS LAST, state_change ASC;"'
+    ;;
+  2)
+    exec docker exec -it "$selected_name" sh -c 'psql -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}"'
+    ;;
+  *)
+    echo "Opção inválida." >&2
+    exit 1
+    ;;
+esac

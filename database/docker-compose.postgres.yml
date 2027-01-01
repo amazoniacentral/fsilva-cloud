@@ -33,7 +33,7 @@ services:
       - "-c"
       - "max_connections=100"
       - "-c"
-      - "idle_session_timeout=60000"
+      - "idle_session_timeout=1800000"
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
